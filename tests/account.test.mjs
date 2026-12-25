@@ -1,0 +1,48 @@
+import assert from 'node:assert/strict';
+import { readFile } from 'node:fs/promises';
+import ts from 'typescript';
+import { DatabaseSync } from 'node:sqlite';
+import { pbkdf2Sync,createHash } from 'node:crypto';
+const sqlite=new DatabaseSync(':memory:');
+sqlite.exec(await readFile('drizzle/0000_profiles.sql','utf8'));
+sqlite.exec(await readFile('drizzle/0001_app_auth.sql','utf8'));
+function makeStatement(sql,params=[]){return {bind:(...args)=>makeStatement(sql,args),first:async()=>sqlite.prepare(sql).get(...params)||null,all:async()=>({results:sqlite.prepare(sql).all(...params)}),run:async()=>sqlite.prepare(sql).run(...params)}}
+const demo='Local-Test-Demo-1234', salt='0102030405060708090a0b0c0d0e0f10';
+globalThis.__accountTestEnv={DEMO_ADMIN_BOOTSTRAP:salt+':'+pbkdf2Sync(demo,Buffer.from(salt,'hex'),100000,32,'sha256').toString('hex'),DB:{prepare:sql=>makeStatement(sql),batch:async stmts=>{sqlite.exec('BEGIN');try{for(let stmt of stmts)await stmt.run();sqlite.exec('COMMIT')}catch(e){sqlite.exec('ROLLBACK');throw e}}}};
+const source=(await readFile('app/api/[...path]/route.ts','utf8')).replace('import { env } from "cloudflare:workers";','const env = globalThis.__accountTestEnv;');
+const code=ts.transpileModule(source,{compilerOptions:{target:ts.ScriptTarget.ES2022,module:ts.ModuleKind.ESNext}}).outputText;
+const api=await import('data:text/javascript;base64,'+Buffer.from(code).toString('base64'));
+const host='https://identityshield.test',reviewer={email:'reviewer@example.invalid',password:'LocalReviewer1234'},admin={email:'admin123@gmail.com',password:demo};
+async function call(method,path,cookie='',body,origin=host){const req=new Request(host+'/api/'+path,{method,headers:{...(cookie?{Cookie:cookie}:{}),...(body?{'Origin':origin,'Content-Type':'application/json'}:{})},...(body?{body:JSON.stringify(body)}:{})});const res=await api[method](req);return{status:res.status,body:await res.json(),cookie:res.headers.get('set-cookie')?.split(';')[0]||'',setCookie:res.headers.get('set-cookie')||''}}
+// Exercise a real legacy administrator rotation without losing the account's ID.
+const oldEmail='admin@identityshield.demo',oldPassword='Old-Local-Admin-1234',oldToken='ab'.repeat(32),legacyId='legacy-admin-id';
+sqlite.prepare("INSERT INTO accounts(user_id,name,email,password_salt,password_hash,role,status,created_at,updated_at) VALUES(?,?,?,?,?,'admin','active',?,?)").run(legacyId,'Legacy Admin',oldEmail,salt,pbkdf2Sync(oldPassword,Buffer.from(salt,'hex'),100000,32,'sha256').toString('hex'),new Date().toISOString(),new Date().toISOString());
+sqlite.prepare("INSERT INTO app_sessions VALUES(?,?,?,?)").run(createHash('sha256').update(oldToken).digest('hex'),legacyId,Date.now(),Date.now()+3600000);
+assert.equal((await call('GET','auth','identityshield_session='+oldToken)).status,401);
+assert.equal((await call('POST','login','',{email:oldEmail,password:oldPassword})).status,401);
+assert.equal((await call('GET','admin')).status,401);
+assert.equal((await call('POST','register','',{name:'Invalid',email:'bad',password:'short'})).status,400);
+assert.equal((await call('POST','register','',{name:'Not Owner',...admin})).status,409);
+assert.equal((await call('POST','login','',{...admin,password:'bad-password'})).status,401);
+let a=await call('POST','login','',admin);assert.equal(a.status,200);assert.equal(a.body.profile.role,'admin');assert.equal(a.body.profile.user_id,legacyId);assert.equal(a.body.profile.email,admin.email);assert.equal(sqlite.prepare('SELECT COUNT(*) n FROM app_sessions WHERE token_hash=?').get(createHash('sha256').update(oldToken).digest('hex')).n,0);assert.equal(sqlite.prepare('SELECT COUNT(*) n FROM accounts WHERE email=?').get(oldEmail).n,0);assert(!a.body.profile.password_hash);assert(a.setCookie.includes('HttpOnly')&&a.setCookie.includes('Secure'));
+let r=await call('POST','register','',{name:'Reviewer',...reviewer,role:'admin',status:'active'});
+assert.equal(r.status,200);assert.equal(r.body.profile.role,'reviewer');assert.equal(r.body.profile.status,'pending');let id=r.body.profile.user_id;
+assert.equal((await call('POST','register','',{name:'Duplicate',...reviewer})).status,409);
+assert.equal((await call('GET','admin',r.cookie)).status,403);
+assert.equal((await call('PATCH','profile',r.cookie,{name:'Blocked'})).status,403);
+assert.equal((await call('POST','login','',{...reviewer,password:'wrong-password'})).status,401);
+assert.equal((await call('PATCH','admin',a.cookie,{user_id:id,status:'active'},'https://other.test')).status,403);
+assert.equal((await call('PATCH','admin',a.cookie,{user_id:id,status:'active'})).body.profile.status,'active');
+assert.equal((await call('GET','auth',r.cookie)).body.profile.status,'active');
+assert.equal((await call('GET','admin',r.cookie)).status,403);
+assert.equal((await call('PATCH','admin',a.cookie,{user_id:a.body.profile.user_id,status:'suspended'})).status,400);
+assert.equal((await call('PATCH','profile',r.cookie,{name:'Updated Reviewer',role:'admin'})).body.profile.role,'reviewer');
+assert.equal((await call('POST','password',r.cookie,{current_password:'bad',new_password:'NewReviewerPass1234'})).status,400);
+let rotated=await call('POST','password',r.cookie,{current_password:reviewer.password,new_password:'NewReviewerPass1234'});assert.equal(rotated.status,200);assert.equal((await call('GET','auth',r.cookie)).status,401);r=rotated;
+assert.equal((await call('PATCH','admin',a.cookie,{user_id:id,status:'suspended'})).body.profile.status,'suspended');assert.equal((await call('GET','auth',r.cookie)).status,401);
+assert.equal((await call('PATCH','admin',a.cookie,{user_id:id,status:'active'})).body.profile.status,'active');
+const list=await call('GET','admin',a.cookie);assert.equal(list.body.users.length,2);assert.equal(list.body.events.length,3);assert(!list.body.users[0].password_hash);
+let sign=await call('POST','login','',{email:reviewer.email,password:'NewReviewerPass1234'});assert.equal(sign.status,200);
+assert.equal((await call('POST','logout',sign.cookie,{})).status,200);assert.equal((await call('GET','auth',sign.cookie)).status,401);
+let saved=sqlite.prepare('SELECT password_hash,password_salt FROM accounts WHERE email=?').get(reviewer.email);assert.notEqual(saved.password_hash,'NewReviewerPass1234');assert.equal(saved.password_hash.length,64);assert.equal(saved.password_salt.length,32);
+console.log('PASS: legacy admin credential rotation, revoked legacy session, registration, shared login, admin bootstrap, invalid credentials, role isolation, approval, suspension, reactivation, password change, cookie session rotation, logout, duplicate/reserved account rejection, CSRF and hashed storage.');
